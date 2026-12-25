@@ -94,6 +94,68 @@ itself is not verified). Keep checks runnable in under 10 minutes each.
 End your reply with the json block and nothing after it.
 """
 
+TOOL_SCHEMA_TOOL = {"type": "function", "function": {
+    "name": "tool_schema",
+    "description": "Return the full parameter schema of one MCP tool. Call this "
+                   "only when the compact signature shown for a tool is not "
+                   "enough to call it correctly.",
+    "parameters": {"type": "object", "properties": {
+        "name": {"type": "string"}}, "required": ["name"]}}}
+
+# -- MCP tool compaction -----------------------------------------------------
+# The full tool catalogues of a task live in the harness (state on disk);
+# the model receives a curated window instead: schemas pruned of prose
+# (descriptions, examples, defaults, titles) while they fit a char budget,
+# and — beyond it — name+signature stubs for the largest tools, whose full
+# pruned schema stays available on demand through tool_schema. A raw
+# catalogue measured 97,507 tokens on a real task and killed the first
+# execute call at a 40,960 window; curation is what makes the window size
+# stop mattering. (Public pattern: deferred/on-demand tool loading.)
+
+MCP_TOOLS_CHAR_BUDGET = int(os.environ.get("HARNESS_MCP_TOOLS_CHAR_BUDGET", "48000"))
+MCP_DESC_CHARS = int(os.environ.get("HARNESS_MCP_DESC_CHARS", "240"))
+
+_SCHEMA_KEEP = {"type", "required", "enum", "items", "properties",
+                "additionalProperties", "anyOf", "oneOf", "allOf",
+                "format", "minimum", "maximum", "minItems", "maxItems",
+                "minLength", "maxLength", "pattern", "$ref", "const"}
+
+
+def _prune_schema(node):
+    """Drop prose/annotations from a JSON schema, keep its contract."""
+    if isinstance(node, list):
+        return [_prune_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for key, value in node.items():
+        if key not in _SCHEMA_KEEP:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {pk: _prune_schema(pv) for pk, pv in value.items()}
+        elif key in ("items", "additionalProperties") and isinstance(value, (dict, list)):
+            out[key] = _prune_schema(value)
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            out[key] = [_prune_schema(x) for x in value]
+        else:
+            out[key] = value
+    return out
+
+
+def _stub_schema(pruned: dict) -> dict:
+    """Depth-1 signature of a pruned schema: property names and types only."""
+    if not isinstance(pruned, dict):
+        return {"type": "object", "properties": {}}
+    props = {}
+    for pk, pv in (pruned.get("properties") or {}).items():
+        ptype = pv.get("type") if isinstance(pv, dict) else None
+        props[pk] = {"type": ptype} if ptype else {}
+    out: dict = {"type": "object", "properties": props}
+    if pruned.get("required"):
+        out["required"] = pruned["required"]
+    return out
+
+
 VERIFY_PROMPT = """You are an adversarial reviewer. You did not produce this work.
 Given the task instruction, the plan, the checklist and the worker's summary,
 inspect the deliverables in the container and find what is WRONG: numbers
@@ -144,6 +206,7 @@ class Agent:
         self.gov = Governor(session.agent_timeout_sec, started=self.state.started)
         self.model = build_model()
         self.mcp_clients: list[McpClient] = []
+        self.mcp_schemas: dict[str, dict] = {}
         self.tools = list(BASE_TOOLS)
         self.summary = "No deliverable produced yet."
         self.messages: list[dict] = []
@@ -179,6 +242,17 @@ class Agent:
                     str(args.get("content", "")).encode("utf-8"),
                     append=bool(args.get("append", False)))
                 return "written"
+            if name == "tool_schema":
+                target = str(args.get("name", ""))
+                schema = self.mcp_schemas.get(target)
+                if schema is None:
+                    matches = [k for k in self.mcp_schemas
+                               if k.endswith("__" + target)]
+                    if len(matches) == 1:
+                        schema = self.mcp_schemas[matches[0]]
+                if schema is None:
+                    return f"error: no stored schema for {target}"
+                return json.dumps(schema)
             if name.startswith("mcp__"):
                 _, server, tool = name.split("__", 2)
                 for client in self.mcp_clients:
@@ -223,14 +297,46 @@ class Agent:
             try:
                 tools = await client.connect()
                 self.mcp_clients.append(client)
+                raw_chars = 0
+                staged = []  # (model-facing name, description, pruned schema)
                 for tool in tools:
-                    self.tools.append({"type": "function", "function": {
-                        "name": f"mcp__{client.name}__{tool['name']}",
-                        "description": (tool.get("description") or "")[:500],
-                        "parameters": tool.get("inputSchema") or
-                        {"type": "object", "properties": {}}}})
+                    fname = f"mcp__{client.name}__{tool['name']}"
+                    raw_schema = tool.get("inputSchema") or \
+                        {"type": "object", "properties": {}}
+                    raw_chars += len(json.dumps(tool))
+                    pruned = _prune_schema(raw_schema)
+                    self.mcp_schemas[fname] = pruned
+                    staged.append((fname,
+                                   (tool.get("description") or "")[:MCP_DESC_CHARS],
+                                   pruned))
+                # Curated window: full pruned schemas while they fit the
+                # budget; the largest tools degrade to stubs first.
+                by_name = {fname: pruned for fname, _, pruned in staged}
+                sizes = sorted(
+                    ((len(json.dumps(pruned)), fname) for fname, _, pruned in staged),
+                    reverse=True)
+                stubbed: set[str] = set()
+                payload = sum(size for size, _ in sizes)
+                for size, fname in sizes:
+                    if payload <= MCP_TOOLS_CHAR_BUDGET:
+                        break
+                    stubbed.add(fname)
+                    payload -= size - len(json.dumps(_stub_schema(by_name[fname])))
+                facing_chars = 0
+                for fname, desc, pruned in staged:
+                    schema = _stub_schema(pruned) if fname in stubbed else pruned
+                    entry = {"type": "function", "function": {
+                        "name": fname, "description": desc, "parameters": schema}}
+                    facing_chars += len(json.dumps(entry))
+                    self.tools.append(entry)
+                if stubbed and not any(
+                        t["function"]["name"] == "tool_schema" for t in self.tools):
+                    self.tools.append(TOOL_SCHEMA_TOOL)
                 self.state.findings.append(
-                    f"MCP server {client.name}: {len(tools)} tools catalogued.")
+                    f"MCP server {client.name}: {len(tools)} tools catalogued; "
+                    f"catalogue {raw_chars} chars raw -> {facing_chars} chars "
+                    f"model-facing ({len(stubbed)} stubbed, full schemas kept "
+                    f"in the harness).")
             except Exception as exc:
                 self.state.findings.append(f"MCP server {server.get('name')}: {exc}")
         return brief
