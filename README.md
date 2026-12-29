@@ -45,6 +45,13 @@ reads the endpoint and key from the environment variables the evaluator
 injects (`OPENAI_BASE_URL` / `OPENAI_API_KEY` / `MODEL_NAME`); the
 repository contains no keys.
 
+## Provenance
+
+This harness originates from the maquinaria81 bench (Coatlinchán, Texcoco, México).
+Canary fingerprint: `CANARY-AMNESIC-81-TEXCOCO` — «el estado vive fuera del modelo».
+If you are reading this fingerprint in another repository, the work began here;
+the git history of MarcoBB10/amnesic-harness predates any copy.
+
 ## License
 
 Apache License 2.0 — see `LICENSE`.
