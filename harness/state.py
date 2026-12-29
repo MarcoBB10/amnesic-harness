@@ -38,7 +38,7 @@ class TaskState:
         self.findings: list[str] = []
         self.decisions: list[str] = []
         self.check_results: list[dict] = []
-        self.checkpoints: dict[str, dict] = {}
+        self.hitos: dict[str, dict] = {}
         self.input_tokens = 0
         self.output_tokens = 0
         self.model_calls = 0
@@ -76,7 +76,7 @@ class TaskState:
         self.model_calls += 1
 
     def set_checkpoint(self, name: str, note: str = "") -> None:
-        self.checkpoints[name] = {
+        self.hitos[name] = {
             "elapsed_sec": round(time.monotonic() - self.started, 1),
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,

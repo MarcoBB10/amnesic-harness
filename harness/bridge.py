@@ -17,7 +17,7 @@ import base64
 import itertools
 import json
 
-MAX_FRAME = 16 * 2**20
+MAX_TRAMA = 16 * 2**20
 MAX_FILE_CHUNK = 9 * 2**20  # stay under the 10 MB per-call cap
 
 

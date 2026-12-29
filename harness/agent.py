@@ -29,7 +29,7 @@ import time
 
 import websockets
 
-from .bridge import MAX_FRAME, BridgeError, TaskCancelled, TaskSession
+from .bridge import MAX_TRAMA, BridgeError, TaskCancelled, TaskSession
 from .governor import Governor
 from .inventory import build_inventory
 from .mcp import McpClient
@@ -166,7 +166,7 @@ file and a value. Do not praise; do not approve by default.
 """
 
 
-def _clip(text: str, limit: int = TOOL_OUTPUT_CHARS) -> str:
+def _recortar(text: str, limit: int = TOOL_OUTPUT_CHARS) -> str:
     if len(text) <= limit:
         return text
     half = limit // 2
@@ -203,7 +203,7 @@ class Agent:
     def __init__(self, session: TaskSession):
         self.session = session
         self.state = TaskState(session.task.get("instruction", ""))
-        self.gov = Governor(session.agent_timeout_sec, started=self.state.started)
+        self.centinela = Governor(session.agent_timeout_sec, started=self.state.started)
         self.model = build_model()
         self.mcp_clients: list[McpClient] = []
         self.mcp_schemas: dict[str, dict] = {}
@@ -214,7 +214,7 @@ class Agent:
     # -- model plumbing ----------------------------------------------------
 
     async def ask(self, messages: list[dict], tools: list[dict]) -> ModelReply:
-        usable = self.gov.usable()
+        usable = self.centinela.usable()
         if usable <= 20:
             raise TaskCancelled("no usable time left for a model call")
         reply = await asyncio.wait_for(
@@ -232,10 +232,10 @@ class Agent:
                 out = res.get("output", "")
                 if res.get("timed_out"):
                     out += "\n[timed out]"
-                return f"exit_code={res.get('exit_code')}\n{_clip(out)}"
+                return f"exit_code={res.get('exit_code')}\n{_recortar(out)}"
             if name == "read_file":
                 data = await self.session.read_file(str(args.get("path", "")))
-                return _clip(data.decode("utf-8", "replace"))
+                return _recortar(data.decode("utf-8", "replace"))
             if name == "write_file":
                 await self.session.write_file(
                     str(args.get("path", "")),
@@ -257,7 +257,7 @@ class Agent:
                 _, server, tool = name.split("__", 2)
                 for client in self.mcp_clients:
                     if client.name == server:
-                        return _clip(await client.call_tool(tool, args))
+                        return _recortar(await client.call_tool(tool, args))
                 return f"error: unknown MCP server {server}"
             return f"error: unknown tool {name}"
         except TaskCancelled:
@@ -272,7 +272,7 @@ class Agent:
         """Tool-calling loop; returns the model's final plain-text reply."""
         final_text = ""
         for _ in range(max_turns):
-            if self.gov.must_wrap_up():
+            if self.centinela.must_wrap_up():
                 break
             messages = _trim_history(messages)
             reply = await self.ask(messages, tools)
@@ -385,12 +385,12 @@ class Agent:
         score = await run_checks(self.session, self.state)
         total_tokens = self.state.input_tokens + self.state.output_tokens
         self.state.set_checkpoint("S0", f"first check pass, score={score:.3f}")
-        self.gov.record_checkpoint("S0", total_tokens, score)
+        self.centinela.record_checkpoint("S0", total_tokens, score)
         if self._all_deliverables_exist():
             self.state.set_checkpoint("S1-candidate", "all deliverables exist")
         rounds = 0
         while score < 1.0 and rounds < MAX_REPAIR_ROUNDS:
-            if self.gov.final_reserve_reached() or self.gov.must_wrap_up():
+            if self.centinela.final_reserve_reached() or self.centinela.must_wrap_up():
                 break
             rounds += 1
             self.state.repair_rounds = rounds
@@ -408,8 +408,8 @@ class Agent:
             total_tokens = self.state.input_tokens + self.state.output_tokens
             label = "S1" if rounds == 1 else "S2"
             self.state.set_checkpoint(label, f"after repair {rounds}, score={score:.3f}")
-            self.gov.record_checkpoint(label, total_tokens, score)
-            if not self.gov.escalation_worth_it():
+            self.centinela.record_checkpoint(label, total_tokens, score)
+            if not self.centinela.escalation_worth_it():
                 self.state.findings.append("Escalation stopped by the S1/S2 death rule.")
                 break
         if score >= 1.0:
@@ -422,7 +422,7 @@ class Agent:
             any(c["name"].endswith(":deliverable") for c in self.state.check_results)
 
     async def _adversarial_review(self) -> None:
-        if self.gov.verify_reserve_reached() or self.gov.must_wrap_up():
+        if self.centinela.verify_reserve_reached() or self.centinela.must_wrap_up():
             return
         messages = [
             {"role": "system", "content": VERIFY_PROMPT},
@@ -433,7 +433,7 @@ class Agent:
         text = await self.run_turns(messages, [BASE_TOOLS[0], BASE_TOOLS[1]], max_turns=24)
         if text and text.strip() != "PASS":
             self.state.findings.append(f"Adversarial review: {text[:1000]}")
-            if not self.gov.final_reserve_reached():
+            if not self.centinela.final_reserve_reached():
                 self.messages.append({"role": "user", "content":
                                       "An adversarial reviewer reported these issues. "
                                       "Fix the real ones:\n" + text[:4000]})
@@ -531,7 +531,7 @@ def run_server() -> None:
     async def main():
         port = int(os.environ.get("PORT", "8000"))
         async with websockets.serve(_handle, "0.0.0.0", port,
-                                    max_size=MAX_FRAME, ping_interval=None):
+                                    max_size=MAX_TRAMA, ping_interval=None):
             await _asyncio.Future()
 
     _asyncio.run(main())
